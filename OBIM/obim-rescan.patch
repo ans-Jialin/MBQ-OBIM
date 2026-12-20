@@ -1,0 +1,79 @@
+diff --git a/OBIM/OBIM.h b/OBIM/OBIM.h
+index 648b888..0a5f74b 100644
+--- a/OBIM/OBIM.h
++++ b/OBIM/OBIM.h
+@@ -131,43 +131,47 @@ struct OBIM
+     map<int,shared_ptr<bucket>>globalMap;
+     shared_mutex L;
+     atomic<long long>pending{0};
++    static constexpr long long noPriority=static_cast<long long>(INT_MAX)+1;
+ 
+     struct ThreadData
+     {
+         shared_ptr<bucket>current;
+         int curIndex=INT_MIN;
+-        int scanStart=INT_MIN;
++        long long scanStart=noPriority;
+     };
+     ThreadData data[TNUM];
+-    atomic<int>newStart[TNUM];
++    atomic<long long>newStart[TNUM];
+ 
+     void notify(int p)
+     {
+         for(int i=0;i<TNUM;i++)
+         {
+-            int old=newStart[i].load(memory_order_relaxed);
++            long long old=newStart[i].load(memory_order_relaxed);
+             while(p<old && !newStart[i].compare_exchange_weak(old,p,memory_order_release,memory_order_relaxed)){}
+         }
+     }
+     bool slowPop(fun &x,int tid)
+     {
++        auto &local=data[tid];
+         shared_lock<shared_mutex>lock(L);
+-        for(auto it=globalMap.lower_bound(data[tid].scanStart);it!=globalMap.end();it++)
++        for(auto it=globalMap.lower_bound(static_cast<int>(local.scanStart));it!=globalMap.end();it++)
+         {
+             if(it->second->pop(x,tid))
+             {
+-                data[tid].current=it->second;
+-                data[tid].curIndex=it->first;
+-                data[tid].scanStart=it->first;
++                local.current=it->second;
++                local.curIndex=it->first;
++                local.scanStart=it->first;
+                 return 1;
+             }
+         }
++        // Leave any notifications published during the scan for the next pop.
++        local.scanStart=noPriority;
+         return 0;
+     }
+     public:
+     OBIM()
+     {
+-        for(int i=0;i<TNUM;i++)newStart[i].store(INT_MAX,memory_order_relaxed);
++        for(int i=0;i<TNUM;i++)newStart[i].store(noPriority,memory_order_relaxed);
+     }
+     void push(fun x,int tid)
+     {
+@@ -190,10 +194,14 @@ struct OBIM
+     }
+     bool pop(fun &x,int tid)
+     {
+-        int p=newStart[tid].exchange(INT_MAX,memory_order_acq_rel);
+-        if(p<data[tid].scanStart)data[tid].scanStart=p;
+-        if(data[tid].current && data[tid].scanStart>=data[tid].curIndex)
+-            if(data[tid].current->pop(x,tid))return 1;
++        auto &local=data[tid];
++        auto &notification=newStart[tid];
++        if(local.scanStart==noPriority && notification.load(memory_order_relaxed)==noPriority)
++            return false;
++        const auto p=notification.exchange(noPriority,memory_order_acq_rel);
++        if(p<local.scanStart)local.scanStart=p;
++        if(local.current && local.scanStart>=local.curIndex)
++            if(local.current->pop(x,tid))return 1;
+         return slowPop(x,tid);
+     }
+     void complete()
